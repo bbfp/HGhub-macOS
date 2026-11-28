@@ -55,9 +55,7 @@ pub fn resource_id(raw: &str) -> String {
 }
 
 fn absolute(base: &str, uri: &str) -> Result<String, String> {
-    let url = Url::parse(base)
-        .and_then(|base| base.join(uri))
-        .map_err(|_| "HLS 地址无效")?;
+    let url = crate::network::media_url(Some(base), uri).map_err(|_| "HLS 地址无效")?;
     if !matches!(url.scheme(), "https" | "http") {
         return Err("HLS 资源必须使用 HTTP(S)".into());
     }
@@ -204,18 +202,18 @@ pub fn decrypt(bytes: &[u8], key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, Strin
 }
 
 pub async fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    match crate::net::fetch_bytes(url).await {
-        Ok((_, bytes)) => Ok(bytes),
-        Err(error) => Err(error),
-    }
+    Ok(crate::net::fetch_bytes(url).await?.bytes)
 }
 
 pub async fn fetch_plan(url: &str) -> Result<MediaPlan, String> {
-    let mut url = url.to_string();
+    let mut url = crate::network::media_url(None, url)
+        .map_err(|_| "HLS 地址无效")?
+        .to_string();
     for _ in 0..3 {
-        let bytes = fetch(&url).await?;
-        match m3u8_rs::parse_playlist_res(&bytes).map_err(|_| "无法读取 HLS 清单")? {
-            Playlist::MediaPlaylist(_) => return parse_media(&bytes, &url),
+        let response = crate::net::fetch_bytes(&url).await?;
+        let playlist_url = response.url.as_str();
+        match m3u8_rs::parse_playlist_res(&response.bytes).map_err(|_| "无法读取 HLS 清单")? {
+            Playlist::MediaPlaylist(_) => return parse_media(&response.bytes, playlist_url),
             Playlist::MasterPlaylist(master) => {
                 let variant = master
                     .variants
@@ -231,7 +229,7 @@ pub async fn fetch_plan(url: &str) -> Result<MediaPlan, String> {
                 }) {
                     return Err("暂不支持单独音轨的 HLS 视频".into());
                 }
-                url = absolute(&url, &variant.uri)?;
+                url = absolute(playlist_url, &variant.uri)?;
             }
         }
     }

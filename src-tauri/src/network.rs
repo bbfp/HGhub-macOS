@@ -14,6 +14,8 @@ use url::{Host, Url};
 pub const SCHEMA_VERSION: u32 = 1;
 pub const PRIMARY_DOMAIN: &str = "https://huangguoai.com";
 pub const DEFAULT_MIRRORS: &[&str] = &[
+    "https://thu.qxeylvrkf.cc",
+    "https://nku.hvgbwwrxd.cc",
     "https://olfs.gitiecgad.cc",
     "https://y6wb.gitiecgad.cc",
     "https://omqefh.gitiecgad.cc",
@@ -116,9 +118,8 @@ pub fn normalize_domain(raw: &str) -> Result<String, String> {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !matches!(url.path(), "" | "/")
     {
-        return Err("只支持不带路径、参数或账号信息的 HTTPS 域名".into());
+        return Err("请填写 HTTPS 整站入口，可带子目录，请去掉参数、片段和账号信息".into());
     }
     let Some(Host::Domain(host)) = url.host() else {
         return Err("请填写公网域名，不支持 IP 地址".into());
@@ -143,7 +144,7 @@ pub fn normalize_domain(raw: &str) -> Result<String, String> {
     if url.port().is_some_and(|port| port != 443) {
         return Err("只支持 HTTPS 默认端口".into());
     }
-    Ok(format!("https://{host}"))
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 pub fn normalize_domains(raw: &[String]) -> Result<Vec<String>, String> {
@@ -332,44 +333,79 @@ fn platform_domains(
     }
 }
 
-/// A site origin is the primary site or one of the user-configured aliases.
-/// CDN hosts returned by the API are deliberately excluded.
+fn site_bases(configured: &[String]) -> impl Iterator<Item = &str> {
+    std::iter::once(PRIMARY_DOMAIN).chain(configured.iter().map(String::as_str))
+}
+
+fn within_site(url: &Url, base: &str) -> bool {
+    url.as_str()
+        .strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
+fn matching_base<'a>(url: &Url, bases: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    bases
+        .filter(|base| within_site(url, base))
+        .max_by_key(|base| base.len())
+}
+
 pub fn is_site_origin(raw: &str) -> bool {
-    let Ok(url) = Url::parse(raw) else {
-        return false;
-    };
-    if url.scheme() != "https" || url.username() != "" || url.password().is_some() {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    let primary = Url::parse(PRIMARY_DOMAIN).expect("primary domain");
-    if host == primary.host_str().unwrap_or_default() {
-        return url.port().is_none_or(|port| port == 443);
-    }
-    let state = STATE.read().expect("network state lock");
-    state.settings.domains.iter().any(|domain| {
-        Url::parse(domain).ok().and_then(|origin| {
-            origin
-                .host_str()
-                .map(|value| value.eq_ignore_ascii_case(&host))
-        }) == Some(true)
-            && url.port().is_none_or(|port| port == 443)
+    Url::parse(raw).is_ok_and(|url| {
+        let state = STATE.read().expect("network state lock");
+        matching_base(&url, site_bases(&state.settings.domains)).is_some()
     })
 }
 
-/// Replace only the parsed origin. Path, query, and fragment are preserved;
-/// hostnames appearing inside a query are never touched.
-pub fn replace_site_origin(raw: &str, target_origin: &str) -> Option<String> {
-    if !is_site_origin(raw) {
-        return None;
+fn rewrite_site_resource(raw: &str, target_base: &str, configured: &[String]) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    let target = target_base.trim_end_matches('/');
+    let source = matching_base(&url, site_bases(configured).chain(std::iter::once(target)))?;
+    // Keep the encoded suffix, including query and fragment, byte-for-byte.
+    Some(format!("{target}{}", &url.as_str()[source.len()..]))
+}
+
+pub fn replace_site_origin(raw: &str, target_base: &str) -> Option<String> {
+    let state = STATE.read().expect("network state lock");
+    rewrite_site_resource(raw, target_base, &state.settings.domains)
+}
+
+/// Site-root references in a mirror's API or playlist refer to its mount
+/// directory. Standard URL resolution still applies to independent CDNs.
+pub(crate) fn media_url(base: Option<&str>, reference: &str) -> Result<Url, url::ParseError> {
+    match Url::parse(reference) {
+        Err(url::ParseError::RelativeUrlWithoutBase) => {}
+        result => return result,
     }
-    let source = Url::parse(raw).ok()?;
-    let _target = Url::parse(target_origin).ok()?;
-    let suffix = source[url::Position::BeforePath..].to_string();
-    Some(format!("{}{}", target_origin.trim_end_matches('/'), suffix))
+    let current;
+    let parent = match base {
+        Some(url) => url,
+        None => {
+            current = referer_for(&current_domain());
+            &current
+        }
+    };
+    let parent = Url::parse(parent)?;
+    let state = STATE.read().expect("network state lock");
+    resolve_media_at(&parent, reference, &state.settings.domains)
+}
+
+fn resolve_media_at(
+    parent: &Url,
+    reference: &str,
+    configured: &[String],
+) -> Result<Url, url::ParseError> {
+    let resolved = parent.join(reference)?;
+    if reference.starts_with('/')
+        && !reference.starts_with("//")
+        && resolved.origin() == parent.origin()
+    {
+        if let Some(site) = matching_base(parent, site_bases(configured)) {
+            if !within_site(&resolved, site) {
+                return Url::parse(&format!("{site}{reference}"));
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 /// Return site-origin candidates in active-first order, or the original URL
@@ -415,20 +451,19 @@ pub fn settings_view() -> NetworkSettingsView {
 
 pub fn record_probe(probe: DomainProbe, prefer_success: bool) {
     let mut state = STATE.write().expect("network state lock");
-    if !state.settings.domains.contains(&probe.domain) {
+    // The settings panel reports list availability and latency. An image
+    // download or an account-specific error is not a new availability test.
+    if state.ranked_domains.is_some() || !state.settings.domains.contains(&probe.domain) {
         return;
     }
-    if probe.ok && prefer_success && state.ranked_domains.is_none() {
+    if probe.ok && prefer_success {
         state.active_domain = Some(probe.domain.clone());
     }
     state.probes.retain(|old| old.domain != probe.domain);
     state.probes.push(probe);
 }
 
-pub fn set_domains(
-    app: &tauri::AppHandle,
-    raw: Vec<String>,
-) -> Result<NetworkSettingsView, String> {
+fn set_domains(app: &tauri::AppHandle, raw: Vec<String>) -> Result<(), String> {
     let settings = NetworkSettings {
         schema_version: SCHEMA_VERSION,
         domains: normalize_domains(&raw)?,
@@ -438,8 +473,7 @@ pub fn set_domains(
         .map_err(|_| "API 域名状态锁失败".to_string())?;
     write_settings_file(&network_path(app)?, &settings)?;
     *state = NetworkState::new(settings, None);
-    drop(state);
-    Ok(settings_view())
+    Ok(())
 }
 
 pub(crate) fn rank_probes(configured: &[String], mut probes: Vec<DomainProbe>) -> Vec<DomainProbe> {
@@ -507,8 +541,7 @@ async fn probe_one(domain: String) -> DomainProbe {
     }
 }
 
-pub async fn probe_domains(raw: Vec<String>) -> Result<NetworkTestResult, String> {
-    let domains = normalize_domains(&raw)?;
+async fn probe_domains(domains: &[String]) -> NetworkTestResult {
     let mut jobs = tokio::task::JoinSet::new();
     for domain in domains.iter().cloned() {
         jobs.spawn(probe_one(domain));
@@ -519,19 +552,18 @@ pub async fn probe_domains(raw: Vec<String>) -> Result<NetworkTestResult, String
             probes.push(probe);
         }
     }
-    let probes = rank_probes(&domains, probes);
+    let probes = rank_probes(domains, probes);
     let first_working = probes
         .iter()
         .find(|probe| probe.ok)
         .map(|probe| probe.domain.clone());
-    Ok(NetworkTestResult {
+    NetworkTestResult {
         probes,
         first_working,
-    })
+    }
 }
 
-fn apply_startup_probe(domains: &[String], probes: Vec<DomainProbe>) {
-    let ranked = rank_probes(domains, probes);
+fn apply_startup_probe(domains: &[String], ranked: Vec<DomainProbe>) {
     let ordered = ranked
         .iter()
         .map(|probe| probe.domain.clone())
@@ -549,27 +581,31 @@ pub async fn ensure_startup_probe() -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Ok(());
     }
-    let domains = {
-        let state = STATE.read().expect("network state lock");
-        if state.ranked_domains.is_some() {
-            return Ok(());
-        }
-        state.settings.domains.clone()
-    };
-    let _guard = STARTUP_PROBE_LOCK.lock().await;
+    if STATE
+        .read()
+        .expect("network state lock")
+        .ranked_domains
+        .is_some()
     {
-        let state = STATE.read().expect("network state lock");
-        if state.ranked_domains.is_some() || state.settings.domains != domains {
-            return Ok(());
-        }
+        return Ok(());
     }
-    let result = probe_domains(domains.clone()).await?;
-    apply_startup_probe(&domains, result.probes);
-    Ok(())
+    let _guard = STARTUP_PROBE_LOCK.lock().await;
+    loop {
+        let domains = {
+            let state = STATE.read().expect("network state lock");
+            if state.ranked_domains.is_some() {
+                return Ok(());
+            }
+            state.settings.domains.clone()
+        };
+        let result = probe_domains(&domains).await;
+        apply_startup_probe(&domains, result.probes);
+    }
 }
 
 #[tauri::command]
 pub async fn network_settings() -> Result<NetworkSettingsView, String> {
+    ensure_startup_probe().await?;
     Ok(settings_view())
 }
 
@@ -578,12 +614,17 @@ pub async fn network_settings_set(
     app: tauri::AppHandle,
     domains: Vec<String>,
 ) -> Result<NetworkSettingsView, String> {
-    set_domains(&app, domains)
+    set_domains(&app, domains)?;
+    network_settings().await
 }
 
 #[tauri::command]
 pub async fn network_settings_test(domains: Vec<String>) -> Result<NetworkTestResult, String> {
-    probe_domains(domains).await
+    let domains = normalize_domains(&domains)?;
+    let result = probe_domains(&domains).await;
+    // An exploratory test of unsaved edits must not change the saved routing.
+    apply_startup_probe(&domains, result.probes.clone());
+    Ok(result)
 }
 
 #[cfg(test)]

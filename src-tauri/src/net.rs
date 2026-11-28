@@ -1,7 +1,7 @@
 //! 网络层：与上游站点对话。
 //!
-//! 站点把全部 `/api/**` 调用收敛成 `POST /api/edge/request` 的信封，
-//! 我们只实现这一个入口，其余接口都是「填 path」。
+//! macOS 按站点实际的 HTTP 方法访问配置入口下的 /api 路由。
+//! Windows 和 Android 沿用原来的边缘信封。
 //!
 //! # 代理（用户反馈「浏览器能开、HGhub 打不开」的根因就在这里）
 //!
@@ -19,8 +19,6 @@
 //! 排查手段：环境变量 `HGHUB_PROXY=http://127.0.0.1:7897` 可强制指定代理，
 //! `net_diag` 命令会输出 DNS/HTTP/环境变量快照。
 
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -197,22 +195,43 @@ pub(crate) async fn edge_once(
     body: Option<&Value>,
     token: Option<&str>,
 ) -> Result<EdgeResponse, EdgeFailure> {
-    let (encoded, ctype) = match body {
-        Some(value) => (
-            B64.encode(
-                serde_json::to_vec(value)
-                    .map_err(|error| EdgeFailure::terminal(error.to_string(), None))?,
-            ),
-            "application/json",
-        ),
-        None => (String::new(), ""),
+    let base = domain.trim_end_matches('/');
+    #[cfg(target_os = "macos")]
+    let request = {
+        let verb = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|error| EdgeFailure::terminal(error.to_string(), None))?;
+        let url = url::Url::parse(&format!("{base}{path}"))
+            .map_err(|_| EdgeFailure::terminal("API 地址无效".into(), None))?;
+        // Only send an account header to an API route inside this configured site.
+        if !url.as_str().starts_with(&format!("{base}/api/")) {
+            return Err(EdgeFailure::terminal("API 地址超出站点范围".into(), None));
+        }
+        let request = client.request(verb, url);
+        match body {
+            Some(value) => request.json(value),
+            None => request,
+        }
     };
-    let envelope = json!({"method": method, "path": path, "body": encoded, "content_type": ctype});
-    let mut request = client
-        .post(format!("{domain}/api/edge/request"))
+    #[cfg(not(target_os = "macos"))]
+    let request = {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let (encoded, ctype) = match body {
+            Some(value) => (
+                STANDARD.encode(
+                    serde_json::to_vec(value)
+                        .map_err(|error| EdgeFailure::terminal(error.to_string(), None))?,
+                ),
+                "application/json",
+            ),
+            None => (String::new(), ""),
+        };
+        client
+            .post(format!("{base}/api/edge/request"))
+            .json(&json!({"method": method, "path": path, "body": encoded, "content_type": ctype}))
+    };
+    let mut request = request
         .header("Accept", "application/json")
-        .header("Referer", format!("{domain}/"))
-        .json(&envelope);
+        .header("Referer", crate::network::referer_for(base));
     if let Some(token) = token.filter(|token| !token.is_empty()) {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
@@ -228,6 +247,9 @@ pub(crate) async fn edge_once(
         let retryable = match status.as_u16() {
             300..=399 => method == "GET" || path.ends_with("loginByPassword"),
             500..=599 => method == "GET" || path.ends_with("loginByPassword"),
+            404 | 405 if cfg!(target_os = "macos") => {
+                method == "GET" || path.ends_with("loginByPassword")
+            }
             401 | 403 => token.is_some(),
             _ => false,
         };
@@ -470,12 +492,17 @@ pub async fn edge_current(method: &str, path: &str, body: Option<Value>) -> Resu
     edge(method, path, body, token.as_deref()).await
 }
 
-/// 拉原始字节（图片 / m3u8 / 分片）。
-pub async fn fetch_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String> {
-    fetch_bytes_routed(url).await
+pub(crate) struct FetchedMedia {
+    pub url: url::Url,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
 }
 
-pub async fn fetch_bytes_routed(raw_url: &str) -> Result<(Option<String>, Vec<u8>), String> {
+/// Keep the final URL so relative playlist references follow mirror switches and redirects.
+pub(crate) async fn fetch_bytes(raw_url: &str) -> Result<FetchedMedia, String> {
+    let absolute =
+        crate::network::media_url(None, raw_url).map_err(|_| "媒体地址无效".to_string())?;
+    let raw_url = absolute.as_str();
     let site_url = crate::network::is_site_origin(raw_url);
     if site_url {
         crate::network::ensure_startup_probe().await?;
@@ -493,6 +520,7 @@ pub async fn fetch_bytes_routed(raw_url: &str) -> Result<(Option<String>, Vec<u8
             let request = client.get(&url).header("Referer", &referer);
             match request.send().await {
                 Ok(response) if response.status().is_success() => {
+                    let url = response.url().clone();
                     let ctype = response
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
@@ -505,23 +533,18 @@ pub async fn fetch_bytes_routed(raw_url: &str) -> Result<(Option<String>, Vec<u8
                             continue;
                         }
                     };
-                    if site_url {
-                        crate::network::record_probe(
-                            crate::network::DomainProbe {
-                                domain: origin.clone(),
-                                ok: true,
-                                status: Some(200),
-                                elapsed_ms: 0,
-                                error: None,
-                            },
-                            true,
-                        );
-                    }
-                    return Ok((ctype, bytes));
+                    return Ok(FetchedMedia {
+                        url,
+                        content_type: ctype,
+                        bytes,
+                    });
                 }
                 Ok(response) => {
                     let status = response.status();
                     last = format!("HTTP {status}");
+                    if site_url && matches!(status.as_u16(), 404 | 405) {
+                        break;
+                    }
                     if status.is_client_error() {
                         return Err(last);
                     }

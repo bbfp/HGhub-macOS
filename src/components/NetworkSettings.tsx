@@ -47,7 +47,7 @@ export default function NetworkSettings() {
     <section className="mt-5 rounded-(--r-md) bg-s2 p-3.5" aria-labelledby="network-settings-title">
       <h2 id="network-settings-title" className="text-[13px] font-semibold text-on">网络设置 · 备用域名</h2>
       <p id="network-domains-help" className="text-[11px] text-mut leading-relaxed mt-2">
-        启动时会并行检测全部域名，按响应速度排序；首选域名失败后自动继续换源。每行一个域名，可添加、删除或调整顺序。
+        每行填写一个能进入短剧列表的站点。启动时会并行请求各站点的视频列表，优先使用最快的可用线路。
       </p>
       {settings && <p className="text-[10.5px] text-mut mt-2 break-all">当前首选读取域名：{settings.active_domain}</p>}
       <label htmlFor="network-domains" className="block text-[11.5px] text-on mt-3">API 域名列表</label>
@@ -57,8 +57,8 @@ export default function NetworkSettings() {
         placeholder="正在读取域名设置…"
         className="mt-1.5 w-full resize-y min-h-28 rounded-(--r-sm) bg-s3 p-2.5 text-[11.5px] font-mono text-on outline-none focus:ring-1 focus:ring-primary disabled:opacity-60" />
       <p className="text-[10.5px] text-mut leading-relaxed mt-1.5">
-        支持直接填写域名，自动补齐 HTTPS。登录、下载和账号操作也会按顺序尝试这些域名。
-        {user && "当前已登录；如果某个镜像不接受当前账号，程序会继续检查其他已配置域名。"}
+        可以直接粘贴域名或带子目录的整站入口，如 example.com/abc/。省略协议时使用 HTTPS。地址发布页请填写其中列出的实际线路。
+        {user && "当前已登录，账号请求也使用已配置的站点。"}
       </p>
       {error && <p role="alert" className="text-[11px] text-danger mt-2 break-words">{error}</p>}
       {settings?.warning && <p role="status" className="text-[11px] text-mut mt-2 break-words">{settings.warning}</p>}

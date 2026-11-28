@@ -146,7 +146,7 @@ pub async fn load_image(url: &str) -> Result<(String, Arc<Vec<u8>>), String> {
             }
         }
     }
-    let (_, bytes) = fetch_bytes(url).await?;
+    let bytes = fetch_bytes(url).await?.bytes;
     let plain = if image_kind(&bytes).is_some() {
         bytes
     } else {
@@ -177,24 +177,20 @@ fn dec(s: &str) -> String {
 }
 
 fn absolutize(base: &str, target: &str) -> String {
-    if target.starts_with("http://") || target.starts_with("https://") {
-        return target.to_string();
-    }
-    if let Ok(b) = url::Url::parse(base) {
-        if let Ok(j) = b.join(target) {
-            return j.to_string();
-        }
-    }
-    target.to_string()
+    crate::network::media_url(Some(base), target)
+        .map_or_else(|_| target.to_string(), |url| url.to_string())
 }
 
-fn rewrite_uri_attr(line: &str, prefix: &str) -> String {
-    // #EXT-X-KEY:...URI="xxx" / #EXT-X-MAP:URI="xxx"
+fn proxy_media_uri(base: &str, uri: &str, prefix: &str, route: &str) -> String {
+    format!("{prefix}/{route}?u={}", enc(&absolutize(base, uri)))
+}
+
+fn rewrite_uri_attr(line: &str, base: &str, prefix: &str, route: &str) -> String {
     if let Some(start) = line.find("URI=\"") {
         let rest = &line[start + 5..];
         if let Some(end) = rest.find('"') {
             let uri = &rest[..end];
-            let new = format!("{prefix}/seg?u={}", enc(uri));
+            let new = proxy_media_uri(base, uri, prefix, route);
             return format!("{}{}{}", &line[..start + 5], new, &rest[end..]);
         }
     }
@@ -203,13 +199,17 @@ fn rewrite_uri_attr(line: &str, prefix: &str) -> String {
 
 /// 取 m3u8 并把 key / 分片地址改写到本地协议。
 pub async fn load_playlist(url: &str, prefix: &str) -> Result<Arc<String>, String> {
+    let absolute = crate::network::media_url(None, url).map_err(|_| "播放清单地址无效")?;
+    let url = absolute.as_str();
     if let Some(hit) = PL_CACHE.lock().unwrap().get(url).cloned() {
         return Ok(hit);
     }
-    let (_, bytes) = fetch_bytes(url).await?;
-    let text = String::from_utf8_lossy(&bytes).to_string();
+    let response = fetch_bytes(url).await?;
+    let base = response.url.as_str();
+    let text = String::from_utf8_lossy(&response.bytes);
 
     let mut out = String::with_capacity(text.len() + 512);
+    let mut next_is_playlist = false;
     for raw in text.lines() {
         let line = raw.trim_end();
         if line.is_empty() {
@@ -217,16 +217,22 @@ pub async fn load_playlist(url: &str, prefix: &str) -> Result<Arc<String>, Strin
             continue;
         }
         if line.starts_with('#') {
-            if line.starts_with("#EXT-X-KEY") || line.starts_with("#EXT-X-MAP") {
-                // 先把相对 URI 绝对化再改写
-                let absolute = absolutize_uri_in_attr(url, line);
-                out.push_str(&rewrite_uri_attr(&absolute, prefix));
+            if line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-MAP:") {
+                out.push_str(&rewrite_uri_attr(line, base, prefix, "seg"));
+            } else if line.starts_with("#EXT-X-MEDIA:")
+                || line.starts_with("#EXT-X-I-FRAME-STREAM-INF:")
+            {
+                out.push_str(&rewrite_uri_attr(line, base, prefix, "hls"));
             } else {
+                if line.starts_with("#EXT-X-STREAM-INF:") {
+                    next_is_playlist = true;
+                }
                 out.push_str(line);
             }
         } else {
-            let absolute = absolutize(url, line);
-            out.push_str(&format!("{prefix}/seg?u={}", enc(&absolute)));
+            let route = if next_is_playlist { "hls" } else { "seg" };
+            out.push_str(&proxy_media_uri(base, line, prefix, route));
+            next_is_playlist = false;
         }
         out.push('\n');
     }
@@ -234,18 +240,6 @@ pub async fn load_playlist(url: &str, prefix: &str) -> Result<Arc<String>, Strin
     let arc = Arc::new(out);
     cache_put(&PL_CACHE, url.to_string(), arc.clone(), PL_CACHE_MAX);
     Ok(arc)
-}
-
-fn absolutize_uri_in_attr(base: &str, line: &str) -> String {
-    if let Some(start) = line.find("URI=\"") {
-        let rest = &line[start + 5..];
-        if let Some(end) = rest.find('"') {
-            let uri = &rest[..end];
-            let abs = absolutize(base, uri);
-            return format!("{}{}{}", &line[..start + 5], abs, &rest[end..]);
-        }
-    }
-    line.to_string()
 }
 
 /// 清空封面 / 播放列表内存缓存
@@ -517,10 +511,13 @@ pub async fn handle(
             Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
         },
         "/seg" => match fetch_bytes(&target).await {
-            Ok((ctype, bytes)) => respond(
+            Ok(response) => respond(
                 200,
-                ctype.as_deref().unwrap_or("application/octet-stream"),
-                bytes,
+                response
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
+                response.bytes,
                 "public, max-age=3600",
             ),
             Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
@@ -574,8 +571,7 @@ mod tests {
         use crate::net::{fetch_playback, playback_url};
         let play = fetch_playback(117, 3, None).await.expect("play api");
         let url = playback_url(&play).expect("video_url");
-        println!("play url: {}", &url[..url.len().min(90)]);
-        let (_, bytes) = fetch_bytes(&url).await.expect("fetch playlist");
+        let bytes = fetch_bytes(&url).await.expect("fetch playlist").bytes;
         let text = String::from_utf8_lossy(&bytes);
         println!(
             "raw playlist len={} head={}",

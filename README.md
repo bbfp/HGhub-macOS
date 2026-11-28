@@ -37,7 +37,7 @@ macOS（Apple Silicon）/ Windows / Android · Fluent 设计 · 沉浸式竖屏�
 │  └─ pages/                 Home / Search / Category / Profile / Posts
 ├─ src-tauri/                Rust 后端
 │  └─ src/
-│     ├─ net.rs              请求层（边缘信封 + 重试）
+│     ├─ net.rs              站点 API、镜像切换与媒体请求
 │     ├─ api.rs              业务命令
 │     ├─ media.rs            封面解密 + HLS 代理 + 缓存
 │     └─ session.rs          token 持久化
@@ -67,7 +67,7 @@ pnpm android:build    # 产出 APK
 
 ## 实现要点
 
-1. **统一边缘信封**：站点把 `/api/**` 收敛为 `POST /api/edge/request`（`method/path/body(base64)/content_type` + `Authorization: Bearer`），本项目只对接这一个入口，无需处理 Cookie。
+1. **站点 API**　macOS 按各接口的 HTTP 方法直接请求配置入口下的 `/api/**`。启动时用真实视频列表并行测速，站点支持子目录。Windows 和 Android 沿用原有边缘信封。
 2. **封面解密**：封面为 AES-128-CBC 密文，Rust 侧解密后经自定义协议输出，前端 `<img>` 直接使用。
 3. **HLS 代理**：m3u8 与分片经自定义协议转发并改写 `#EXT-X-KEY` / 分片地址，绕开 WebView 的 CORS 与防盗链。
 4. **自定义协议**：Windows 为 `http://hg.localhost/*`，Android 为 `https://hg.localhost/*`（由 Rust 侧按平台生成，避免 WebView 无法解析）。

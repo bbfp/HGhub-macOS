@@ -13,6 +13,17 @@ export function mediaBase(platform: Platform): string {
   return platform === "macos" ? "hg://localhost" : "http://hg.localhost";
 }
 
+/** Links in a site's pages may already include the mirror's mount directory. */
+export function sitePageUrl(base: string, path: string): string {
+  const site = new URL(base);
+  const suffix = path.startsWith("/") ? path : "/" + path;
+  const [pathname] = suffix.split(/[?#]/, 1);
+  if (site.pathname !== "/" && (pathname === site.pathname || pathname.startsWith(site.pathname + "/"))) {
+    return site.origin + suffix;
+  }
+  return base + suffix;
+}
+
 export function defaultStartupTab(platform: Platform): StartupTab {
   return platform === "macos" ? "profile" : "home";
 }

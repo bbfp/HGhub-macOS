@@ -496,6 +496,39 @@ impl Source {
                     let uri = uri.to_string();
                     eprintln!("[fixture] request {uri}");
                     *counts.lock().unwrap().entry(uri.clone()).or_insert(0) += 1;
+                    // Dedicated redirect fixtures keep the request source and
+                    // the playlist's real directory observably different.
+                    let redirected_hls = match uri.split('?').next().unwrap() {
+                        "/redirected-hls/media.m3u8" => Some((
+                            302,
+                            "Location: /mounted/hls/media.m3u8\r\n",
+                            "",
+                        )),
+                        "/redirected-hls/master.m3u8" => Some((
+                            302,
+                            "Location: /mounted/hls/master.m3u8\r\n",
+                            "",
+                        )),
+                        "/mounted/hls/master.m3u8" => Some((
+                            200,
+                            "",
+                            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nvariants/media.m3u8\n",
+                        )),
+                        "/mounted/hls/media.m3u8" | "/mounted/hls/variants/media.m3u8" => Some((
+                            200,
+                            "",
+                            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin?auth_key=a%2Fb\",IV=0x00000000000000000000000000000001\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nsegment.m4s\n#EXT-X-ENDLIST\n",
+                        )),
+                        _ => None,
+                    };
+                    if let Some((status, location, body)) = redirected_hls {
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 {status} Fixture\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        return;
+                    }
                     let active = concurrent.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(active, Ordering::SeqCst);
                     let name = uri.split('?').next().unwrap().rsplit('/').next().unwrap();
@@ -614,6 +647,43 @@ impl Drop for Source {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
     }
+}
+
+#[tokio::test]
+async fn redirected_hls_download_plan_uses_final_url_for_segment_key_and_map() {
+    let source = Source::start();
+    let plan = hls::fetch_plan(&format!("{}/redirected-hls/media.m3u8", source.base))
+        .await
+        .unwrap();
+    assert_eq!(source.count("/redirected-hls/media.m3u8"), 1);
+    assert_eq!(source.count("/mounted/hls/media.m3u8"), 1);
+    assert_eq!(plan.segments.len(), 1);
+    assert_eq!(
+        plan.segments[0].url,
+        format!("{}/mounted/hls/segment.m4s", source.base)
+    );
+    assert_eq!(
+        plan.segments[0].encryption.as_ref().unwrap().url,
+        format!("{}/mounted/hls/key.bin?auth_key=a%2Fb", source.base)
+    );
+    assert_eq!(
+        plan.init.as_ref().unwrap().url,
+        format!("{}/mounted/hls/init.mp4", source.base)
+    );
+}
+
+#[tokio::test]
+async fn redirected_hls_download_master_follows_variant_at_final_location() {
+    let source = Source::start();
+    let plan = hls::fetch_plan(&format!("{}/redirected-hls/master.m3u8", source.base))
+        .await
+        .unwrap();
+    assert_eq!(source.count("/mounted/hls/variants/media.m3u8"), 1);
+    assert_eq!(source.count("/redirected-hls/variants/media.m3u8"), 0);
+    assert_eq!(
+        plan.segments[0].url,
+        format!("{}/mounted/hls/variants/segment.m4s", source.base)
+    );
 }
 
 async fn wait_for(

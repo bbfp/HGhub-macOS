@@ -133,6 +133,152 @@ fn client() -> reqwest::Client {
 }
 const OK: &str = r#"{"status":1,"data":{"items":[{"id":117}]}}"#;
 
+#[tokio::test]
+async fn redirected_hls_browser_uses_final_url_for_segment_key_and_map() {
+    let final_site = Fixture::start(
+        200,
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin?auth_key=a%2Fb\",IV=0x00000000000000000000000000000001\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nsegment.m4s\n#EXT-X-ENDLIST\n",
+        None,
+    );
+    let entry = Fixture::start(
+        302,
+        "",
+        Some(format!("{}/apps/hg/hls/main.m3u8", final_site.base)),
+    );
+    let rewritten =
+        crate::media::load_playlist(&format!("{}/old/main.m3u8", entry.base), "hg://localhost")
+            .await
+            .unwrap();
+    let references = rewritten
+        .lines()
+        .filter_map(|line| {
+            if line.starts_with('#') {
+                line.split_once("URI=\"")
+                    .and_then(|(_, tail)| tail.split_once('"'))
+                    .map(|(uri, _)| uri)
+            } else if line.is_empty() {
+                None
+            } else {
+                Some(line)
+            }
+        })
+        .map(|uri| {
+            let local = url::Url::parse(uri).unwrap();
+            assert_eq!(local.path(), "/seg");
+            local
+                .query_pairs()
+                .find(|(key, _)| key == "u")
+                .unwrap()
+                .1
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(entry.count(), 1);
+    assert_eq!(final_site.count(), 1);
+    assert_eq!(
+        references,
+        vec![
+            format!("{}/apps/hg/hls/key.bin?auth_key=a%2Fb", final_site.base),
+            format!("{}/apps/hg/hls/init.mp4", final_site.base),
+            format!("{}/apps/hg/hls/segment.m4s", final_site.base),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn redirected_hls_browser_master_routes_variant_to_local_hls() {
+    let final_site = Fixture::start(
+        200,
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nvariants/main.m3u8?auth_key=a%2Fb\n",
+        None,
+    );
+    let entry = Fixture::start(
+        302,
+        "",
+        Some(format!("{}/apps/hg/master.m3u8", final_site.base)),
+    );
+    let rewritten =
+        crate::media::load_playlist(&format!("{}/old/master.m3u8", entry.base), "hg://localhost")
+            .await
+            .unwrap();
+    let variant = rewritten
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap();
+    let local = url::Url::parse(variant).unwrap();
+    assert_eq!(
+        local.path(),
+        "/hls",
+        "variant playlists must be rewritten recursively"
+    );
+    assert_eq!(
+        local.query_pairs().find(|(key, _)| key == "u").unwrap().1,
+        format!(
+            "{}/apps/hg/variants/main.m3u8?auth_key=a%2Fb",
+            final_site.base
+        )
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn native_get_uses_public_rest_path_and_preserves_query_under_site_prefix() {
+    let fixture = Fixture::start(200, OK, None);
+    let reply = edge_once(
+        &client(),
+        &format!("{}/prefix/mobile/", fixture.base),
+        "GET",
+        "/api/videos?page=2&size=10&keyword=a%2Fb%20c&sort=latest",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.data["items"][0]["id"], 117);
+    assert_eq!(fixture.count(), 1);
+    let request = fixture.requests.lock().unwrap()[0].clone();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "GET /prefix/mobile/api/videos?page=2&size=10&keyword=a%2Fb%20c&sort=latest HTTP/1.1"
+    );
+    assert_eq!(request.split_once("\r\n\r\n").unwrap().1, "");
+    assert!(!request.contains("/api/edge/request"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn native_post_sends_original_json_once_to_public_rest_under_site_prefix() {
+    let fixture = Fixture::start(200, r#"{"status":1,"data":{"id":118}}"#, None);
+    let body = json!({"video_id": 117, "content": "a/b 中文", "options": {"notify": false}});
+    let reply = edge_once(
+        &client(),
+        &format!("{}/prefix/mobile/", fixture.base),
+        "POST",
+        "/api/comment?source=desktop%2Fmac",
+        Some(&body),
+        Some("test-token"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(reply.data, json!({"id": 118}));
+    assert_eq!(fixture.count(), 1);
+    let request = fixture.requests.lock().unwrap()[0].clone();
+    assert_eq!(
+        request.lines().next().unwrap(),
+        "POST /prefix/mobile/api/comment?source=desktop%2Fmac HTTP/1.1"
+    );
+    let (headers, payload) = request.split_once("\r\n\r\n").unwrap();
+    assert!(headers
+        .to_ascii_lowercase()
+        .contains("content-type: application/json"));
+    assert!(headers.contains("Bearer test-token"));
+    assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), body);
+    assert!(!request.contains("/api/edge/request"));
+}
+
 #[test]
 fn playback_url_accepts_current_stream_shape_and_legacy_shape() {
     let current = json!({
@@ -227,14 +373,14 @@ async fn anonymous_reads_try_transport_then_5xx_then_success_in_order() {
 }
 
 #[tokio::test]
-async fn client_and_business_errors_do_not_fall_back() {
+async fn terminal_client_and_business_errors_do_not_fall_back() {
     for (status, body) in [
         (401, "unauthorized"),
         (403, "forbidden"),
+        #[cfg(not(target_os = "macos"))]
         (404, "missing"),
         (429, "rate limit"),
         (200, r#"{"status":0,"msg":"bad request"}"#),
-        (200, "<html>challenge</html>"),
     ] {
         let first = Fixture::start(status, body, None);
         let second = Fixture::start(200, OK, None);
@@ -248,17 +394,71 @@ async fn client_and_business_errors_do_not_fall_back() {
             |_| {},
         )
         .await;
-        if status == 200 && body == "<html>challenge</html>" {
-            assert!(
-                result.is_ok(),
-                "HTML gateway should fail over to the second configured origin"
-            );
-            assert_eq!(second.count(), 1);
-        } else {
-            assert!(result.is_err(), "accepted {status}/{body}");
-            assert_eq!(second.count(), 0);
-        }
+        assert!(result.is_err(), "accepted {status}/{body}");
+        assert_eq!(second.count(), 0);
         assert_eq!(first.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn reads_fall_back_after_missing_routes_or_invalid_json() {
+    for (status, body) in [
+        #[cfg(target_os = "macos")]
+        (404, "missing"),
+        #[cfg(target_os = "macos")]
+        (405, "method not allowed"),
+        (200, "<html>challenge</html>"),
+        (200, "{incomplete json"),
+    ] {
+        let first = Fixture::start(status, body, None);
+        let second = Fixture::start(200, OK, None);
+        let result = edge_at(
+            &client(),
+            &[first.base.clone(), second.base.clone()],
+            "GET",
+            "/api/videos?page=1&size=1",
+            None,
+            None,
+            |_| {},
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "read must fall back after {status}/{body}: {result:?}"
+        );
+        assert_eq!(result.unwrap()["items"][0]["id"], 117);
+        assert_eq!(first.count(), 1);
+        assert_eq!(second.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_mutations_do_not_repeat_after_missing_routes_or_invalid_json() {
+    for (status, body) in [
+        (404, "missing"),
+        (405, "method not allowed"),
+        (200, "<html>challenge</html>"),
+    ] {
+        let first = Fixture::start(status, body, None);
+        let second = Fixture::start(200, OK, None);
+        let body_to_send = json!({"video_id": 117, "content": "fixture comment"});
+        let result = edge_at(
+            &client(),
+            &[first.base.clone(), second.base.clone()],
+            "POST",
+            "/api/comment",
+            Some(&body_to_send),
+            Some("test-token"),
+            |_| {},
+        )
+        .await;
+        assert!(result.is_err(), "accepted {status}/{body}");
+        assert_eq!(first.count(), 1);
+        assert_eq!(
+            second.count(),
+            0,
+            "ordinary mutation must not be resubmitted"
+        );
     }
 }
 

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { detectPlatform, mediaBase } from "./platform";
+import { detectPlatform, mediaBase, sitePageUrl } from "./platform";
 import type {
   CommentPage, Detail, DownloadSettings, DownloadStatusSummary, DownloadTask, LibraryDrama, LibraryPage, LibraryUpdate, NetworkSettingsView, NetworkTestResult, Paged, PlayInfo, Post, RankItem, User, VideoCard,
 } from "./types";
@@ -14,8 +14,7 @@ export const platform = detectPlatform(navigator.userAgent);
 
 export const LOCAL = mediaBase(platform);
 let activeSiteOrigin = "https://huangguoai.com";
-export const currentSiteOrigin = () => activeSiteOrigin;
-export const siteUrl = (path = "") => `${activeSiteOrigin}${path.startsWith("/") ? path : `/${path}`}`;
+export const siteUrl = (path = "") => sitePageUrl(activeSiteOrigin, path);
 
 /** 封面：经本地协议解密（站点封面是 AES 密文）。 */
 export const cover = (url?: string, _w = 480) =>
