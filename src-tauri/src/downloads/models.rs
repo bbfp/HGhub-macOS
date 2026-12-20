@@ -67,6 +67,43 @@ pub struct DownloadTask {
     pub cover_url: Option<String>,
 }
 
+/// UI snapshots never copy media URLs, encryption metadata, or resume records.
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadTaskSummary {
+    pub id: String,
+    pub drama_id: i64,
+    pub drama_title: String,
+    pub episode: u32,
+    pub episode_title: String,
+    pub status: DownloadStatus,
+    pub progress: f32,
+    pub total_segments: usize,
+    pub completed_count: usize,
+    pub error: Option<String>,
+    pub cover_url: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+impl From<&DownloadTask> for DownloadTaskSummary {
+    fn from(t: &DownloadTask) -> Self {
+        Self {
+            id: t.id.clone(),
+            drama_id: t.drama_id,
+            drama_title: t.drama_title.clone(),
+            episode: t.episode,
+            episode_title: t.episode_title.clone(),
+            status: t.status.clone(),
+            progress: t.progress,
+            total_segments: t.total_segments,
+            completed_count: t.completed_segments.len(),
+            error: t.error.clone(),
+            cover_url: t.cover_url.clone(),
+            created_at: t.created_at.clone(),
+            updated_at: t.updated_at.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DownloadSettings {
     pub schema_version: u32,
@@ -264,5 +301,16 @@ pub fn task_temp_dir_for_resume(root: &Path, drama_id: i64, title: &str, episode
         current
     } else {
         legacy
+    }
+}
+
+impl DownloadTask {
+    pub(super) fn apply_progress(&mut self, progress: Self) {
+        self.source_url = progress.source_url;
+        self.total_segments = progress.total_segments;
+        self.completed_segments = progress.completed_segments;
+        self.init_segment = progress.init_segment;
+        self.progress = progress.progress;
+        self.updated_at = progress.updated_at;
     }
 }

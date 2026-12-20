@@ -8,6 +8,41 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Resolve a single requested video or cover without reading the other files.
+pub struct MediaLocation {
+    root: PathBuf,
+    drama: i64,
+    title: String,
+    episode: u32,
+}
+
+impl From<&DownloadTask> for MediaLocation {
+    fn from(t: &DownloadTask) -> Self {
+        Self {
+            root: PathBuf::from(&t.root_dir),
+            drama: t.drama_id,
+            title: t.drama_title.clone(),
+            episode: t.episode,
+        }
+    }
+}
+
+impl MediaLocation {
+    pub fn matches(&self, target: &Path, image: bool) -> bool {
+        let current = super::drama_dir(&self.root, self.drama, &self.title);
+        let legacy = super::legacy_drama_dir(&self.root, self.drama);
+        [current, legacy].into_iter().any(|base| {
+            let expected = if image {
+                base.join("cover.img")
+            } else {
+                base.join("episodes")
+                    .join(format!("{:03}.mp4", self.episode))
+            };
+            target == expected
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LibraryEpisode {
     pub episode: u32,
@@ -225,6 +260,32 @@ pub fn parse_remote_episodes(value: &Value) -> Vec<(u32, String)> {
     result.sort_unstable_by_key(|(episode, _)| *episode);
     result.dedup_by_key(|(episode, _)| *episode);
     result
+}
+
+pub fn media_identity(path: &Path, image: bool) -> Option<(i64, Option<u32>)> {
+    let (folder, episode) = if image {
+        if path.file_name()? != "cover.img" {
+            return None;
+        }
+        (path.parent()?, None)
+    } else {
+        if path.extension()? != "mp4" || path.parent()?.file_name()? != "episodes" {
+            return None;
+        }
+        (
+            path.parent()?.parent()?,
+            Some(path.file_stem()?.to_str()?.parse().ok()?),
+        )
+    };
+    let drama = folder
+        .file_name()?
+        .to_str()?
+        .strip_prefix("drama-")?
+        .split('-')
+        .next()?
+        .parse()
+        .ok()?;
+    Some((drama, episode))
 }
 
 #[cfg(test)]

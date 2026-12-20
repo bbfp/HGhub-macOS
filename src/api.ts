@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { detectPlatform, mediaBase, sitePageUrl } from "./platform";
 import type {
-  CommentPage, Detail, DownloadSettings, DownloadStatusSummary, DownloadTask, LibraryDrama, LibraryPage, LibraryUpdate, NetworkSettingsView, NetworkTestResult, Paged, PlayInfo, Post, RankItem, User, VideoCard,
+  CommentPage, Detail, DownloadSettings, DownloadStatusSummary, DownloadTask, LibraryRecord, LibraryUpdate, NetworkSettingsView, NetworkTestResult, Paged, PlayInfo, Post, RankItem, User, VideoCard,
 } from "./types";
 
 /* ── 运行环境 ───────────────────────────────────────────── */
@@ -86,24 +86,15 @@ export const api = {
   downloadLocalPath: (id: string) => invoke<string>("download_local_path", { id }),
   downloadReveal: (id: string) => invoke<void>("download_reveal", { id }),
   downloadDelete: (ids: string[]) => invoke<number>("download_delete", { ids }),
-  downloadTasks: () => invoke<DownloadTask[]>("download_tasks"),
+  downloadTasks: () => invoke<DownloadTask[]>("download_task_summaries"),
   downloadStatus: (dramaIds: number[]) => invoke<DownloadStatusSummary[]>("download_status", { dramaIds }),
   downloadWarnings: () => invoke<string[]>("download_warnings"),
-  downloadEnqueue: (args: { dramaId: number; dramaTitle: string; episode: number; episodeTitle: string; sourceUrl: string; rootDir?: string; coverUrl?: string }) =>
-    invoke<DownloadTask>("download_enqueue", {
-      dramaId: args.dramaId,
-      dramaTitle: args.dramaTitle,
-      episode: args.episode,
-      episodeTitle: args.episodeTitle,
-      sourceUrl: args.sourceUrl,
-      rootDir: args.rootDir ?? null,
-      coverUrl: args.coverUrl ?? null,
-    }),
+  downloadEnqueueBatch: (episodes: { dramaId: number; dramaTitle: string; episode: number; episodeTitle: string; sourceUrl: string; coverUrl?: string }[], rootDir?: string) =>
+    invoke<DownloadTask[]>("download_enqueue_batch", { episodes, rootDir: rootDir ?? null }),
   downloadPause: (id: string) => invoke<void>("download_pause", { id }),
   downloadResume: (id: string) => invoke<void>("download_resume", { id }),
   downloadCancel: (id: string) => invoke<void>("download_cancel", { id }),
-  downloadLibraryPage: (cursor?: string, limit = 20) =>
-    invoke<LibraryPage>("download_library_page", { cursor: cursor ?? null, limit }),
+  downloadLibraryIndex: () => invoke<LibraryRecord[]>("download_library_index"),
   downloadLibraryUpdateCheck: (dramaIds?: number[]) =>
     invoke<LibraryUpdate[]>("download_library_update_check", { dramaIds: dramaIds ?? null }),
   netDiag: () => invoke<Record<string, unknown>>("net_diag"),

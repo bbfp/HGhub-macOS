@@ -1,9 +1,9 @@
-use super::{DownloadSettings, DownloadTask, SCHEMA_VERSION};
-use serde::Serialize;
+use super::{hls, DownloadSettings, DownloadStatus, DownloadTask, SCHEMA_VERSION};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 use tokio::io::AsyncWriteExt;
@@ -60,9 +60,29 @@ pub async fn atomic_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Resul
     atomic_bytes(path, &bytes).await
 }
 
-#[derive(Clone)]
+#[derive(Default)]
+struct Snapshot {
+    hash: String,
+    bytes: Vec<u8>,
+}
+
 pub struct Store {
     dir: PathBuf,
+    // Only the download actor publishes snapshots and checkpoints.
+    snapshot: tokio::sync::Mutex<Snapshot>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Checkpoint<T> {
+    snapshot_hash: String,
+    active: Vec<T>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Row<'a> {
+    Known(&'a DownloadTask),
+    Preserved(Value),
 }
 
 pub struct Loaded {
@@ -73,7 +93,10 @@ pub struct Loaded {
 
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            snapshot: Default::default(),
+        }
     }
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join("downloads").join(name)
@@ -106,55 +129,128 @@ impl Store {
             }
         };
         let mut tasks = Vec::new();
-        for entry in &raw {
+        let mut preserved = Vec::new();
+        // Retain opaque rows and rows with extension fields. Ordinary v1 rows
+        // need only the typed copy, including all their segment checksums.
+        let mut known_fields = HashSet::new();
+        for entry in raw {
             if entry.get("schema_version").and_then(Value::as_u64) != Some(SCHEMA_VERSION as u64) {
                 warnings.push("有其他版本的下载记录，已保留，当前版本不修改它们。".into());
+                preserved.push(entry);
                 continue;
             }
-            match serde_json::from_value(entry.clone()) {
-                Ok(task) => tasks.push(task),
-                Err(error) => warnings.push(format!("一条下载记录无法读取，已保留原记录：{error}")),
+            match DownloadTask::deserialize(&entry) {
+                Ok(task) => {
+                    if known_fields.is_empty() {
+                        if let Value::Object(fields) =
+                            serde_json::to_value(&task).map_err(|e| e.to_string())?
+                        {
+                            known_fields.extend(fields.into_iter().map(|(k, _)| k));
+                        }
+                    }
+                    if entry
+                        .as_object()
+                        .is_some_and(|obj| obj.keys().any(|k| !known_fields.contains(k)))
+                    {
+                        preserved.push(entry);
+                    }
+                    tasks.push(task);
+                }
+                Err(error) => {
+                    warnings.push(format!("一条下载记录无法读取，已保留原记录：{error}"));
+                    preserved.push(entry);
+                }
             }
+        }
+        // A crash between atomic renames can leave an older checkpoint. Never
+        // let stale data override a different queue, pause, deletion or retry.
+        match tokio::fs::read(self.path("progress.json")).await {
+            Ok(data) => match serde_json::from_slice::<Checkpoint<DownloadTask>>(&data) {
+                Ok(cp) if cp.snapshot_hash == hls::hash(&bytes) => {
+                    for saved in cp.active {
+                        if let Some(task) = tasks.iter_mut().find(|t| {
+                            t.status == DownloadStatus::Downloading
+                                && t.id == saved.id
+                                && t.created_at == saved.created_at
+                                && t.root_dir == saved.root_dir
+                                && t.drama_id == saved.drama_id
+                                && t.episode == saved.episode
+                        }) {
+                            task.apply_progress(saved);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => warnings
+                    .push("分片进度文件损坏，已使用上一次完整下载记录，恢复时会重新校验。".into()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("无法读取分片进度：{e}")),
         }
         Ok(Loaded {
             tasks,
-            raw,
+            raw: preserved,
             warnings,
         })
     }
 
-    // The manager is the sole writer. Overlay typed fields on the raw view to
-    // retain future records and extra fields when an older app saves progress.
+    pub async fn save_progress(&self, tasks: &[DownloadTask]) -> Result<(), String> {
+        let checkpoint = Checkpoint {
+            snapshot_hash: self.snapshot.lock().await.hash.clone(),
+            active: tasks
+                .iter()
+                .filter(|t| t.status == DownloadStatus::Downloading)
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&checkpoint).map_err(|e| e.to_string())?;
+        atomic_bytes(&self.path("progress.json"), &bytes).await
+    }
+
     pub async fn save(&self, tasks: &[DownloadTask], raw: &[Value]) -> Result<(), String> {
         self.save_removed(tasks, raw, &HashSet::new()).await
     }
 
-    /// Save after removing known v1 task records. Unknown schema records and
-    /// malformed records are retained so a newer/foreign task is never deleted
-    /// by this version.
     pub async fn save_removed(
         &self,
         tasks: &[DownloadTask],
         raw: &[Value],
         removed_ids: &HashSet<String>,
     ) -> Result<(), String> {
-        let mut result = without_removed(raw, removed_ids);
-        for task in tasks {
-            let value = serde_json::to_value(task).map_err(|e| e.to_string())?;
-            if let Some(old) = result.iter_mut().find(|entry| {
-                entry.get("id").and_then(Value::as_str) == Some(task.id.as_str())
-                    && entry.get("schema_version").and_then(Value::as_u64)
-                        == Some(SCHEMA_VERSION as u64)
-                    && serde_json::from_value::<DownloadTask>((*entry).clone()).is_ok()
-            }) {
-                if let (Some(old), Some(new)) = (old.as_object_mut(), value.as_object()) {
-                    old.extend(new.clone());
+        let mut rows = Vec::with_capacity(tasks.len() + raw.len());
+        let mut extensions = HashMap::new();
+        for entry in without_removed(raw, removed_ids) {
+            if entry["schema_version"] == SCHEMA_VERSION {
+                if let Ok(old) = DownloadTask::deserialize(&entry) {
+                    extensions.insert(old.id, entry);
+                    continue;
                 }
+            }
+            rows.push(Row::Preserved(entry));
+        }
+        for task in tasks {
+            if let Some(Value::Object(mut fields)) = extensions.remove(&task.id) {
+                if let Value::Object(known) =
+                    serde_json::to_value(task).map_err(|e| e.to_string())?
+                {
+                    fields.extend(known);
+                }
+                rows.push(Row::Preserved(Value::Object(fields)));
             } else {
-                result.push(value);
+                rows.push(Row::Known(task));
             }
         }
-        atomic_json(&self.path("tasks.json"), &result).await
+        rows.extend(extensions.into_values().map(Row::Preserved));
+        // Reuse the large v1 serialization buffer across state transitions.
+        let mut snapshot = self.snapshot.lock().await;
+        snapshot.bytes.clear();
+        serde_json::to_writer(&mut snapshot.bytes, &rows).map_err(|e| e.to_string())?;
+        let hash = hls::hash(&snapshot.bytes);
+        atomic_bytes(&self.path("tasks.json"), &snapshot.bytes).await?;
+        snapshot.hash = hash;
+        // An interrupted cleanup is harmless: the digest above makes the old
+        // progress file inert. No verified segment is discarded on recovery.
+        let _ = tokio::fs::remove_file(self.path("progress.json")).await;
+        Ok(())
     }
 
     pub async fn settings(&self, default_root: PathBuf) -> Result<DownloadSettings, String> {

@@ -360,7 +360,8 @@ async fn local_file(app: &AppHandle, target: &str, range: Option<&str>) -> Respo
     let Ok(file) = tokio::fs::canonicalize(target).await else {
         return respond(404, "text/plain", b"file not found".to_vec(), "no-store");
     };
-    let Ok(tasks) = crate::downloads::load_tasks(app).await else {
+    let requested = std::path::Path::new(target);
+    let Ok(allowed) = crate::downloads::registered_media(app, requested, false).await else {
         return respond(
             503,
             "text/plain",
@@ -368,21 +369,14 @@ async fn local_file(app: &AppHandle, target: &str, range: Option<&str>) -> Respo
             "no-store",
         );
     };
-    let mut allowed = false;
-    for task in tasks {
-        let expected = crate::downloads::episode_path_for_read(
-            std::path::Path::new(&task.root_dir),
-            task.drama_id,
-            &task.drama_title,
-            task.episode,
+    // Do not let a symlink inside a registered drama redirect to another file.
+    if file != requested {
+        return respond(
+            403,
+            "text/plain",
+            b"non-canonical local media".to_vec(),
+            "no-store",
         );
-        if tokio::fs::canonicalize(expected)
-            .await
-            .is_ok_and(|expected| expected == file)
-        {
-            allowed = true;
-            break;
-        }
     }
     if !allowed {
         return respond(
@@ -399,7 +393,8 @@ async fn local_image(app: &AppHandle, target: &str) -> Response<Vec<u8>> {
     let Ok(file) = tokio::fs::canonicalize(target).await else {
         return respond(404, "text/plain", b"image not found".to_vec(), "no-store");
     };
-    let Ok(tasks) = crate::downloads::load_tasks(app).await else {
+    let requested = std::path::Path::new(target);
+    let Ok(allowed) = crate::downloads::registered_media(app, requested, true).await else {
         return respond(
             503,
             "text/plain",
@@ -407,28 +402,14 @@ async fn local_image(app: &AppHandle, target: &str) -> Response<Vec<u8>> {
             "no-store",
         );
     };
-    let mut allowed = false;
-    for task in tasks {
-        let expected = crate::downloads::episode_path_for_read(
-            std::path::Path::new(&task.root_dir),
-            task.drama_id,
-            &task.drama_title,
-            task.episode,
+    // Do not let a symlink inside a registered drama redirect to another file.
+    if file != requested {
+        return respond(
+            403,
+            "text/plain",
+            b"non-canonical local media".to_vec(),
+            "no-store",
         );
-        let Some(cover) = expected
-            .parent()
-            .and_then(std::path::Path::parent)
-            .map(|dir| dir.join("cover.img"))
-        else {
-            continue;
-        };
-        if tokio::fs::canonicalize(cover)
-            .await
-            .is_ok_and(|cover| cover == file)
-        {
-            allowed = true;
-            break;
-        }
     }
     if !allowed {
         return respond(

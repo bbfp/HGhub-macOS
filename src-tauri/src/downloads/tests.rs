@@ -50,6 +50,99 @@ fn task(root: &Path, drama_id: i64, episode: u32, source_url: &str) -> DownloadT
 }
 
 #[tokio::test]
+async fn large_queue_summaries_keep_progress_without_serializing_resume_records() {
+    let dir = test_dir("large-queue-summaries");
+    let app_dir = dir.join("app");
+    let segments: Vec<_> = (0..64)
+        .map(|index| SegmentRecord {
+            index,
+            uri_sha256: "a".repeat(64),
+            byte_len: 4096,
+            sha256: "b".repeat(64),
+            key_uri_sha256: Some("c".repeat(64)),
+            iv: Some("d".repeat(32)),
+            sequence: Some(index as u64),
+        })
+        .collect();
+    let mut tasks: Vec<_> = (1..=1200)
+        .map(|drama_id| {
+            let mut item = task(&dir, drama_id, 1, "https://example.invalid/video.m3u8");
+            item.status = DownloadStatus::Completed;
+            item.progress = 100.0;
+            item.total_segments = segments.len();
+            item.completed_segments = segments.clone();
+            item
+        })
+        .collect();
+    // A paused partial download exercises progress without network or timing races.
+    let mut partial = task(&dir, 1201, 2, "https://example.invalid/partial.m3u8");
+    partial.status = DownloadStatus::Paused;
+    partial.progress = 37.5;
+    partial.total_segments = segments.len();
+    partial.completed_segments = segments[..24].to_vec();
+    partial.init_segment = Some(segments[0].clone());
+    partial.cover_url = Some("https://example.invalid/cover.jpg".into());
+    partial.error = Some("paused fixture".into());
+    tasks.push(partial.clone());
+    let full_queue_bytes = serde_json::to_vec(&tasks).unwrap().len();
+    let store = storage::Store::new(app_dir.clone());
+    store.save(&tasks, &[]).await.unwrap();
+    let manager = DownloadManager::new(5);
+    manager.initialize(app_dir).await.unwrap();
+
+    for _ in 0..3 {
+        let summaries = manager.task_summaries().await.unwrap();
+        let snapshot = serde_json::to_value(&summaries).unwrap();
+        let rows = snapshot.as_array().unwrap();
+        assert_eq!(rows.len(), tasks.len());
+        for row in rows {
+            for field in ["completed_segments", "init_segment", "source_url"] {
+                assert!(
+                    row.get(field).is_none(),
+                    "queue summary must omit resume-only field {field}"
+                );
+            }
+        }
+        // Payload size is deterministic; a wall-clock threshold would be flaky in CI.
+        assert!(
+            serde_json::to_vec(&summaries).unwrap().len() < full_queue_bytes / 10,
+            "polling summaries must not carry the full segment-heavy queue"
+        );
+        let row = rows.iter().find(|row| row["id"] == partial.id).unwrap();
+        let expected = serde_json::to_value(&partial).unwrap();
+        for field in [
+            "id",
+            "drama_id",
+            "drama_title",
+            "episode",
+            "episode_title",
+            "status",
+            "progress",
+            "total_segments",
+            "error",
+            "cover_url",
+            "created_at",
+            "updated_at",
+        ] {
+            assert_eq!(row[field], expected[field], "summary lost {field}");
+        }
+        assert_eq!(row["completed_count"], 24);
+        let completed = rows.iter().find(|row| row["id"] == "1-1").unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["progress"], 100.0);
+        assert_eq!(completed["total_segments"], 64);
+        assert_eq!(completed["completed_count"], 64);
+    }
+
+    manager.shutdown().await.unwrap();
+    assert_eq!(
+        store.load().await.unwrap().tasks,
+        tasks,
+        "compact UI snapshots must retain durable progress and resume records"
+    );
+}
+
+#[tokio::test]
 async fn library_groups_verified_files_and_paginates_by_drama() {
     let dir = test_dir("library-page");
     let tasks = vec![
@@ -1373,5 +1466,155 @@ async fn cancel_after_mp4_publication_keeps_episode_completed_and_playable() {
     })
     .await;
     decode(&path).await;
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn progress_checkpoint_matches_only_its_durable_queue() {
+    let dir = test_dir("queue-checkpoint");
+    let store = storage::Store::new(dir.clone());
+    let mut rows: Vec<_> = (1..=100)
+        .map(|n| {
+            let mut row = task(&dir, n, 1, "");
+            row.status = DownloadStatus::Completed;
+            row
+        })
+        .collect();
+    rows[0].status = DownloadStatus::Downloading;
+    store.save(&rows, &[]).await.unwrap();
+    let path = dir.join("downloads/tasks.json");
+    let base = std::fs::read(&path).unwrap();
+    rows[0].progress = 0.7;
+    rows[0].source_url = "https://example.invalid/updated".into();
+    store.save_progress(&rows).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), base);
+    let checkpoint = dir.join("downloads/progress.json");
+    let partial = std::fs::read(&checkpoint).unwrap();
+    assert!(partial.len() < base.len() / 10);
+    assert_eq!(
+        storage::Store::new(dir.clone()).load().await.unwrap().tasks,
+        rows
+    );
+    rows[0].progress = 0.9;
+    store.save(&rows, &[]).await.unwrap();
+    std::fs::write(&checkpoint, partial).unwrap();
+    assert_eq!(store.load().await.unwrap().tasks, rows);
+    std::fs::write(&checkpoint, b"broken").unwrap();
+    let recovered = store.load().await.unwrap();
+    assert_eq!(recovered.tasks, rows);
+    assert!(!recovered.warnings.is_empty());
+}
+
+#[tokio::test]
+async fn batch_enqueue_is_idempotent_and_retains_paused_progress() {
+    let dir = test_dir("queue-batch");
+    let app = dir.join("app");
+    let store = storage::Store::new(app.clone());
+    let mut paused = task(&dir, 1, 1, "");
+    paused.status = DownloadStatus::Paused;
+    paused.progress = 0.25;
+    store.save(&[paused.clone()], &[]).await.unwrap();
+    let manager =
+        DownloadManager::with_resolver(5, Arc::new(|_, _| Box::pin(std::future::pending())));
+    manager.initialize(app).await.unwrap();
+    let batch: Vec<_> = (1..=84)
+        .map(|i| task(&dir, (i - 1) % 30 + 2, (i as u32 - 1) / 30 + 1, ""))
+        .collect();
+    manager.enqueue_batch(batch.clone()).await.unwrap();
+    let mut repeat = batch;
+    repeat.push(task(&dir, 1, 1, ""));
+    manager.enqueue_batch(repeat).await.unwrap();
+    let rows = manager.task_summaries().await.unwrap();
+    assert_eq!(rows.len(), 85);
+    assert_eq!(
+        rows.iter()
+            .filter(|t| t.status == DownloadStatus::Downloading)
+            .count(),
+        5
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|t| t.status == DownloadStatus::Queued)
+            .count(),
+        79
+    );
+    assert_eq!(store.load().await.unwrap().tasks[0], paused);
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn indexed_library_can_find_duplicate_roots_without_exposing_other_paths() {
+    let dir = test_dir("index-two-volumes");
+    let app = dir.join("app");
+    let mut legacy = task(&dir.join("old"), 71, 1, "");
+    legacy.id = "legacy".into();
+    legacy.status = DownloadStatus::Completed;
+    let mut current = task(&dir.join("current"), 71, 1, "");
+    current.status = DownloadStatus::Completed;
+    let older = legacy_episode_path(&dir.join("old"), 71, 1);
+    let newer = episode_path(&dir.join("current"), 71, &current.drama_title, 1);
+    for file in [&older, &newer] {
+        write_receipted_file(file, b"data").await;
+    }
+    storage::Store::new(app.clone())
+        .save(&[legacy, current], &[])
+        .await
+        .unwrap();
+    let manager = DownloadManager::new(5);
+    manager.initialize(app).await.unwrap();
+    let records = manager.library(Some(vec![71, 72])).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0]
+            .downloaded_episodes
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(library::media_identity(&newer, false), Some((71, Some(1))));
+    let cover = newer.parent().unwrap().parent().unwrap().join("cover.img");
+    assert_eq!(library::media_identity(&cover, true), Some((71, None)));
+    let paths = manager.media(71, Some(1)).await.unwrap();
+    assert_eq!(paths.len(), 2);
+    for f in [&newer, &older] {
+        assert!(paths.iter().any(|entry| entry.matches(f, false)));
+    }
+    assert!(paths.iter().any(|entry| entry.matches(&cover, true)));
+    assert!(!paths
+        .iter()
+        .any(|entry| entry.matches(&newer.with_file_name("002.mp4"), false)));
+    assert!(!paths
+        .iter()
+        .any(|entry| entry.matches(&dir.join("private/drama-71/episodes/001.mp4"), false)));
+    assert!(manager.media(71, Some(2)).await.unwrap().is_empty());
+    std::fs::remove_file(&older).unwrap();
+    assert!(!library::verified_file(&older).await);
+    assert!(library::verified_file(&newer).await);
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_batch_publication_restores_existing_queue() {
+    let dir = test_dir("batch-rollback");
+    let app = dir.join("app");
+    let mut failed = task(&dir, 1, 1, "");
+    failed.status = DownloadStatus::Failed;
+    failed.error = Some("preserve me".into());
+    let store = storage::Store::new(app.clone());
+    store.save(&[failed.clone()], &[]).await.unwrap();
+    let manager = DownloadManager::new(5);
+    manager.initialize(app.clone()).await.unwrap();
+    std::fs::rename(
+        app.join("downloads/tasks.json"),
+        app.join("downloads/prior.json"),
+    )
+    .unwrap();
+    std::fs::create_dir(app.join("downloads/tasks.json")).unwrap();
+    assert!(manager
+        .enqueue_batch(vec![task(&dir, 1, 1, ""), task(&dir, 2, 1, "")])
+        .await
+        .is_err());
+    assert_eq!(manager.tasks().await.unwrap(), vec![failed]);
     manager.shutdown().await.unwrap();
 }

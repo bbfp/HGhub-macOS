@@ -1,7 +1,7 @@
 use super::{
-    index::{self, DownloadMarker, RemoteCheck},
+    index::{self, DownloadMarker, DramaRecord, RemoteCheck},
     storage::{self, Store},
-    worker, DownloadLimits, DownloadSettings, DownloadStatus, DownloadTask,
+    worker, DownloadLimits, DownloadSettings, DownloadStatus, DownloadTask, DownloadTaskSummary,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -65,14 +65,18 @@ enum SettingsUpdate {
     Limits(DownloadLimits),
 }
 enum Message {
-    Enqueue(DownloadTask, Reply<DownloadTask>),
+    Enqueue(Vec<DownloadTask>, Reply<Vec<DownloadTask>>),
+    Summaries(Reply<Vec<DownloadTaskSummary>>),
+    Task(String, Reply<DownloadTask>),
+    Library(Option<HashSet<i64>>, Reply<Vec<DramaRecord>>),
+    Media(i64, Option<u32>, Reply<Vec<super::library::MediaLocation>>),
     Change(String, Action, Reply<()>),
     Delete(Vec<String>, Reply<usize>),
     Tasks(Reply<Vec<DownloadTask>>),
     Warnings(Reply<Vec<String>>),
     LibraryStatus(Vec<i64>, Reply<Vec<DownloadMarker>>),
     RemoteChecks(Vec<RemoteCheck>, Reply<()>),
-    Progress(DownloadTask, u64, Reply<()>),
+    Progress(Box<DownloadTask>, u64, Reply<()>),
     Finished(String, u64, Result<(), String>),
     Settings(PathBuf, Option<SettingsUpdate>, Reply<DownloadSettings>),
     #[cfg(test)]
@@ -147,16 +151,20 @@ impl DownloadManager {
                 .warnings
                 .push(format!("下载设置无法读取，已有任务暂用默认并发；请先修复设置文件，再新增任务或保存设置：{error}")),
         }
+        let mut recovered = false;
         for task in &mut loaded.tasks {
             if matches!(
                 task.status,
                 DownloadStatus::Queued | DownloadStatus::Downloading
             ) {
+                recovered |= task.status == DownloadStatus::Downloading || task.error.is_some();
                 task.status = DownloadStatus::Queued;
                 task.error = None;
             }
         }
-        store.save(&loaded.tasks, &loaded.raw).await?;
+        if recovered {
+            store.save(&loaded.tasks, &loaded.raw).await?;
+        }
         let (sender, receiver) = mpsc::unbounded_channel();
         self.sender
             .set(sender)
@@ -193,6 +201,24 @@ impl DownloadManager {
     pub async fn tasks(&self) -> Result<Vec<DownloadTask>, String> {
         self.request(Message::Tasks).await
     }
+    pub async fn task_summaries(&self) -> Result<Vec<DownloadTaskSummary>, String> {
+        self.request(Message::Summaries).await
+    }
+    pub async fn task(&self, id: String) -> Result<DownloadTask, String> {
+        self.request(|reply| Message::Task(id, reply)).await
+    }
+    pub async fn library(&self, ids: Option<Vec<i64>>) -> Result<Vec<DramaRecord>, String> {
+        self.request(|reply| Message::Library(ids.map(|ids| ids.into_iter().collect()), reply))
+            .await
+    }
+    pub async fn media(
+        &self,
+        drama: i64,
+        episode: Option<u32>,
+    ) -> Result<Vec<super::library::MediaLocation>, String> {
+        self.request(|reply| Message::Media(drama, episode, reply))
+            .await
+    }
     pub async fn warnings(&self) -> Result<Vec<String>, String> {
         self.request(Message::Warnings).await
     }
@@ -205,7 +231,16 @@ impl DownloadManager {
             .await
     }
     pub async fn enqueue(&self, task: DownloadTask) -> Result<DownloadTask, String> {
-        self.request(|reply| Message::Enqueue(task, reply)).await
+        self.enqueue_batch(vec![task])
+            .await?
+            .pop()
+            .ok_or_else(|| "没有可加入的集数".into())
+    }
+    pub async fn enqueue_batch(
+        &self,
+        tasks: Vec<DownloadTask>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        self.request(|reply| Message::Enqueue(tasks, reply)).await
     }
     pub async fn pause(&self, id: &str) -> Result<(), String> {
         self.request(|reply| Message::Change(id.into(), Action::Pause, reply))
@@ -260,7 +295,7 @@ impl DownloadManager {
         .await
     }
     pub(super) async fn progress(&self, task: DownloadTask, generation: u64) -> Result<(), String> {
-        self.request(|reply| Message::Progress(task, generation, reply))
+        self.request(|reply| Message::Progress(Box::new(task), generation, reply))
             .await
     }
     #[cfg(test)]
@@ -304,6 +339,89 @@ pub(super) fn next_task(
     })
 }
 
+// Validate and stage the entire batch before mutating the queue. Roll back
+// only changed rows on a write error, without cloning the historical library.
+async fn enqueue_batch(
+    store: &Store,
+    loaded: &mut storage::Loaded,
+    incoming: Vec<DownloadTask>,
+) -> Result<(Vec<DownloadTask>, Vec<(i64, u32)>), String> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    let mut updates = Vec::new();
+    let mut missing = Vec::new();
+    for mut task in incoming {
+        if !seen.insert((task.drama_id, task.episode, task.root_dir.clone())) {
+            continue;
+        }
+        let pos = loaded.tasks.iter().position(|old| {
+            old.drama_id == task.drama_id
+                && old.episode == task.episode
+                && old.root_dir == task.root_dir
+        });
+        if let Some(index) = pos {
+            let old = &loaded.tasks[index];
+            let missing_output = if old.status == DownloadStatus::Completed {
+                let output = super::episode_path_for_read(
+                    std::path::Path::new(&old.root_dir),
+                    old.drama_id,
+                    &old.drama_title,
+                    old.episode,
+                );
+                match tokio::fs::metadata(output).await {
+                    Ok(_) => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(e) => return Err(format!("无法检查已有视频，已保留记录：{e}")),
+                }
+            } else {
+                false
+            };
+            if !missing_output
+                && !matches!(
+                    old.status,
+                    DownloadStatus::Failed | DownloadStatus::Cancelled
+                )
+            {
+                result.push(old.clone());
+                continue;
+            }
+            let mut next = old.clone();
+            if !task.source_url.is_empty() {
+                next.source_url = task.source_url;
+            }
+            next.status = DownloadStatus::Queued;
+            next.error = None;
+            next.updated_at = storage::now();
+            if missing_output {
+                next.progress = 0.0;
+                missing.push((old.drama_id, old.episode));
+            }
+            task = next;
+        }
+        updates.push((pos, task.clone()));
+        result.push(task);
+    }
+    if !updates.is_empty() {
+        let old_len = loaded.tasks.len();
+        let mut rollback = Vec::new();
+        for (pos, row) in updates {
+            if let Some(i) = pos {
+                rollback.push((i, std::mem::replace(&mut loaded.tasks[i], row)));
+            } else {
+                loaded.tasks.push(row);
+            }
+        }
+        if let Err(e) = store.save(&loaded.tasks, &loaded.raw).await {
+            loaded.tasks.truncate(old_len);
+            for (i, old) in rollback {
+                loaded.tasks[i] = old;
+            }
+            return Err(format!("保存下载队列失败，本批未加入：{e}"));
+        }
+    }
+    Ok((result, missing))
+}
+
 async fn event_loop(
     manager: DownloadManager,
     store: Store,
@@ -317,13 +435,14 @@ async fn event_loop(
     let mut generation = 0u64;
     let mut storage_failed = false;
     loop {
-        if !storage_failed {
+        if !storage_failed && active.len() < manager.limits().max_tasks {
             let limits = manager.limits();
-            while active.len() < limits.max_tasks {
-                let snapshot: Vec<_> = active
-                    .iter()
-                    .map(|(id, run)| (id.clone(), run.drama))
-                    .collect();
+            let mut snapshot: Vec<_> = active
+                .iter()
+                .map(|(id, run)| (id.clone(), run.drama))
+                .collect();
+            let mut starting = Vec::new();
+            while snapshot.len() < limits.max_tasks {
                 let Some(index) = next_task(
                     &loaded.tasks,
                     &snapshot,
@@ -332,28 +451,39 @@ async fn event_loop(
                 ) else {
                     break;
                 };
-                loaded.tasks[index].status = DownloadStatus::Downloading;
-                loaded.tasks[index].updated_at = storage::now();
+                let task = &mut loaded.tasks[index];
+                task.status = DownloadStatus::Downloading;
+                task.updated_at = storage::now();
+                snapshot.push((task.id.clone(), task.drama_id));
+                last_drama = Some(task.drama_id);
+                starting.push(index);
+            }
+            // Publish the selected group once. No worker may begin unless the
+            // entire set of running IDs has been committed successfully.
+            if !starting.is_empty() {
                 if let Err(error) = store.save(&loaded.tasks, &loaded.raw).await {
+                    for i in starting {
+                        loaded.tasks[i].status = DownloadStatus::Queued;
+                    }
                     loaded
                         .warnings
                         .push(format!("无法保存任务，已停止启动新下载：{error}"));
                     storage_failed = true;
-                    break;
+                    continue;
                 }
+            }
+            for index in starting {
                 generation += 1;
                 let run_generation = generation;
                 let task = loaded.tasks[index].clone();
-                last_drama = Some(task.drama_id);
                 let control = Arc::new(Control::new());
                 let run_control = control.clone();
                 let handle_manager = manager.clone();
-                let run_task = task.clone();
+                let id = task.id.clone();
                 let handle = tokio::spawn(async move {
                     let result =
-                        worker::download(&handle_manager, run_task, run_generation, run_control)
-                            .await;
-                    let _ = handle_manager.send(Message::Finished(task.id, run_generation, result));
+                        worker::download(&handle_manager, task, run_generation, run_control).await;
+                    let _ = handle_manager.send(Message::Finished(id, run_generation, result));
                 });
                 active.insert(
                     loaded.tasks[index].id.clone(),
@@ -370,6 +500,55 @@ async fn event_loop(
             break;
         };
         match message {
+            Message::Summaries(reply) => {
+                let _ = reply.send(Ok(loaded
+                    .tasks
+                    .iter()
+                    .map(DownloadTaskSummary::from)
+                    .collect()));
+            }
+            Message::Library(ids, reply) => {
+                let mut records: Vec<_> = library_index
+                    .dramas
+                    .values()
+                    .filter(|d| {
+                        !d.downloaded_episodes.is_empty()
+                            && ids.as_ref().is_none_or(|ids| ids.contains(&d.drama_id))
+                    })
+                    .cloned()
+                    .collect();
+                records.sort_by(|a, b| {
+                    b.last_downloaded_at
+                        .cmp(&a.last_downloaded_at)
+                        .then(a.drama_id.cmp(&b.drama_id))
+                });
+                let _ = reply.send(Ok(records));
+            }
+            Message::Media(drama, episode, reply) => {
+                let mut seen = HashSet::new();
+                let paths = loaded
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        t.drama_id == drama
+                            && t.status == DownloadStatus::Completed
+                            && episode.is_none_or(|n| n == t.episode)
+                            && seen.insert((&t.root_dir, &t.drama_title))
+                    })
+                    .map(super::library::MediaLocation::from)
+                    .collect();
+                let _ = reply.send(Ok(paths));
+            }
+            Message::Task(id, reply) => {
+                let _ = reply.send(
+                    loaded
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .cloned()
+                        .ok_or_else(|| "下载任务不存在".into()),
+                );
+            }
             Message::Tasks(reply) => {
                 let _ = reply.send(Ok(loaded.tasks.clone()));
             }
@@ -381,89 +560,36 @@ async fn event_loop(
             }
             Message::RemoteChecks(checks, reply) => {
                 library_index.apply_remote_checks(&checks);
+                // A failed cache write must not silently disable the scheduler.
                 let result = index::save(&data_dir, &library_index).await;
-                if result.is_err() {
-                    storage_failed = true;
+                if let Err(e) = &result {
+                    loaded.warnings.push(format!("保存检查结果失败：{e}"));
                 }
                 let _ = reply.send(result);
             }
-            Message::Enqueue(mut incoming, reply) => {
+            Message::Enqueue(incoming, reply) => {
                 if storage_failed {
                     let _ = reply.send(Err(
                         "下载记录无法保存，请检查磁盘空间和目录权限后重启".into()
                     ));
                     continue;
                 }
-                let mut index_changed = false;
-                let position = loaded.tasks.iter().position(|old| {
-                    old.drama_id == incoming.drama_id
-                        && old.episode == incoming.episode
-                        && old.root_dir == incoming.root_dir
-                });
-                if let Some(index) = position {
-                    let old = &loaded.tasks[index];
-                    let missing_output = if old.status == DownloadStatus::Completed {
-                        let output = super::episode_path_for_read(
-                            std::path::Path::new(&old.root_dir),
-                            old.drama_id,
-                            &old.drama_title,
-                            old.episode,
-                        );
-                        match tokio::fs::metadata(output).await {
-                            Ok(_) => false,
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                            Err(error) => {
-                                let _ = reply
-                                    .send(Err(format!("无法检查已有视频，已保留记录：{error}")));
-                                continue;
+                match enqueue_batch(&store, &mut loaded, incoming).await {
+                    Ok((rows, missing)) => {
+                        if !missing.is_empty() {
+                            for (drama, episode) in missing {
+                                library_index.remove_episode(drama, episode);
+                            }
+                            if let Err(e) = index::save(&data_dir, &library_index).await {
+                                loaded.warnings.push(format!("保存本地下载索引失败：{e}"));
                             }
                         }
-                    } else {
-                        false
-                    };
-                    if !missing_output
-                        && !matches!(
-                            old.status,
-                            DownloadStatus::Failed | DownloadStatus::Cancelled
-                        )
-                    {
-                        let _ = reply.send(Ok(old.clone()));
-                        continue;
+                        let _ = reply.send(Ok(rows));
                     }
-                    let mut next = old.clone();
-                    if !incoming.source_url.is_empty() {
-                        next.source_url = incoming.source_url;
-                    }
-                    next.status = DownloadStatus::Queued;
-                    next.error = None;
-                    if missing_output {
-                        next.progress = 0.0;
-                    }
-                    next.updated_at = storage::now();
-                    incoming = next;
-                    loaded.tasks[index] = incoming.clone();
-                    if missing_output {
-                        library_index.remove_episode(incoming.drama_id, incoming.episode);
-                        index_changed = true;
-                    }
-                } else {
-                    loaded.tasks.push(incoming.clone());
-                }
-                let result = store
-                    .save(&loaded.tasks, &loaded.raw)
-                    .await
-                    .map(|_| incoming);
-                if result.is_err() {
-                    storage_failed = true;
-                }
-                if index_changed {
-                    if let Err(error) = index::save(&data_dir, &library_index).await {
-                        loaded
-                            .warnings
-                            .push(format!("保存本地下载索引失败：{error}"));
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
-                let _ = reply.send(result);
             }
             Message::Change(id, action, reply) => {
                 let Some(task) = loaded.tasks.iter_mut().find(|task| task.id == id) else {
@@ -613,15 +739,14 @@ async fn event_loop(
                     continue;
                 }
                 if let Some(task) = loaded.tasks.iter_mut().find(|task| task.id == progress.id) {
-                    task.source_url = progress.source_url;
-                    task.total_segments = progress.total_segments;
-                    task.completed_segments = progress.completed_segments;
-                    task.init_segment = progress.init_segment;
-                    task.progress = progress.progress;
+                    task.apply_progress(*progress);
                     task.updated_at = storage::now();
                 }
-                let result = store.save(&loaded.tasks, &loaded.raw).await;
-                if result.is_err() {
+                let result = store.save_progress(&loaded.tasks).await;
+                if let Err(error) = &result {
+                    loaded
+                        .warnings
+                        .push(format!("保存分片进度失败，已暂停调度：{error}"));
                     storage_failed = true;
                 }
                 let _ = reply.send(result);

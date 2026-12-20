@@ -11,7 +11,7 @@ mod tests;
 mod worker;
 
 pub(crate) use hls::resource_id;
-pub use index::{DownloadMarker, RemoteCheck};
+pub use index::{DownloadMarker, DramaRecord, RemoteCheck};
 pub use manager::DownloadManager;
 pub use models::*;
 use std::path::PathBuf;
@@ -36,27 +36,32 @@ pub async fn load_settings(app: &AppHandle) -> Result<DownloadSettings, String> 
         .await
 }
 
-pub async fn load_tasks(app: &AppHandle) -> Result<Vec<DownloadTask>, String> {
-    app.state::<crate::api::Api>().downloads.tasks().await
-}
-
-async fn all_library_items(
-    tasks: &[DownloadTask],
-    root: &std::path::Path,
-) -> Result<Vec<library::LibraryDrama>, String> {
-    let mut cursor = 0;
-    let mut result = Vec::new();
-    loop {
-        let page = library::build_page(tasks, root, cursor, 50).await?;
-        let count = page.items.len();
-        result.extend(page.items);
-        let Some(next) = page.next_cursor else { break };
-        cursor = next.parse::<usize>().map_err(|_| "本地库游标无效")?;
-        if count == 0 {
-            break;
+pub async fn registered_media(
+    app: &AppHandle,
+    target: &std::path::Path,
+    image: bool,
+) -> Result<bool, String> {
+    let Some((drama, episode)) = library::media_identity(target, image) else {
+        return Ok(false);
+    };
+    let matches = app
+        .state::<crate::api::Api>()
+        .downloads
+        .media(drama, episode)
+        .await?;
+    for entry in matches {
+        if entry.matches(target, image) {
+            return Ok(true);
         }
     }
-    Ok(result)
+    Ok(false)
+}
+
+#[tauri::command]
+pub async fn download_library_index(
+    state: State<'_, crate::api::Api>,
+) -> Result<Vec<DramaRecord>, String> {
+    state.downloads.library(None).await
 }
 
 #[tauri::command]
@@ -84,34 +89,41 @@ pub async fn download_library_page(
 
 #[tauri::command]
 pub async fn download_library_update_check(
-    app: AppHandle,
     state: State<'_, crate::api::Api>,
     drama_ids: Option<Vec<i64>>,
 ) -> Result<Vec<library::LibraryUpdate>, String> {
     if !cfg!(target_os = "macos") {
         return Err("本地库目前仅支持 macOS 版".into());
     }
-    let settings = load_settings(&app).await?;
-    let tasks = state.downloads.tasks().await?;
-    let items = all_library_items(&tasks, std::path::Path::new(&settings.root_dir)).await?;
-    let wanted = drama_ids.map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>());
+    let mut items = state.downloads.library(drama_ids).await?.into_iter();
     let checked_at = storage::now();
     let mut result = Vec::new();
     let mut checks = Vec::new();
-    for drama in items {
-        if wanted
-            .as_ref()
-            .is_some_and(|ids| !ids.contains(&drama.drama_id))
-        {
-            continue;
+    // Visible pages and an explicit "check all" share one concurrency budget.
+    static REMOTE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let mut requests = tokio::task::JoinSet::new();
+    loop {
+        while requests.len() < 4 {
+            let Some(drama) = items.next() else { break };
+            requests.spawn(async move {
+                let _permit = REMOTE
+                    .acquire()
+                    .await
+                    .expect("update semaphore remains open");
+                let response = crate::net::edge_current(
+                    "GET",
+                    &format!("/api/videos/{}", drama.drama_id),
+                    None,
+                )
+                .await;
+                (drama, response)
+            });
         }
-        let local = drama
-            .episodes
-            .iter()
-            .map(|episode| episode.episode)
-            .collect::<Vec<_>>();
-        let checked =
-            crate::net::edge_current("GET", &format!("/api/videos/{}", drama.drama_id), None).await;
+        let Some(next) = requests.join_next().await else {
+            break;
+        };
+        let (drama, checked) = next.map_err(|e| format!("检查更新中断：{e}"))?;
+        let local = drama.downloaded_episodes.into_iter().collect::<Vec<_>>();
         match checked {
             Ok(value) => {
                 let remote = library::parse_remote_episodes(&value);
@@ -179,7 +191,9 @@ pub async fn download_library_update_check(
             }),
         }
     }
-    state.downloads.record_remote_checks(checks).await?;
+    if !checks.is_empty() {
+        state.downloads.record_remote_checks(checks).await?;
+    }
     Ok(result)
 }
 
@@ -233,21 +247,20 @@ pub async fn download_local_path(
     state: State<'_, crate::api::Api>,
     id: String,
 ) -> Result<String, String> {
-    let task = state
-        .downloads
-        .tasks()
-        .await?
-        .into_iter()
-        .find(|task| task.id == id)
-        .ok_or("下载任务不存在")?;
-    Ok(episode_path_for_read(
+    let task = state.downloads.task(id).await?;
+    if task.status != DownloadStatus::Completed {
+        return Err("该集尚未下载完成".into());
+    }
+    let output = episode_path_for_read(
         std::path::Path::new(&task.root_dir),
         task.drama_id,
         &task.drama_title,
         task.episode,
-    )
-    .to_string_lossy()
-    .into_owned())
+    );
+    if !library::verified_file(&output).await {
+        return Err("本地视频或校验回执不存在，请检查下载目录".into());
+    }
+    Ok(output.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -255,13 +268,7 @@ pub async fn download_reveal(state: State<'_, crate::api::Api>, id: String) -> R
     if !cfg!(target_os = "macos") {
         return Err("打开本地文件目前仅支持 macOS 版".into());
     }
-    let task = state
-        .downloads
-        .tasks()
-        .await?
-        .into_iter()
-        .find(|task| task.id == id)
-        .ok_or("下载任务不存在")?;
+    let task = state.downloads.task(id).await?;
     if task.status != DownloadStatus::Completed {
         return Err("只有已完成任务可以打开本地文件".into());
     }
@@ -280,6 +287,13 @@ pub async fn download_reveal(state: State<'_, crate::api::Api>, id: String) -> R
         .spawn()
         .map_err(|error| format!("无法打开 Finder：{error}"))?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn download_task_summaries(
+    state: State<'_, crate::api::Api>,
+) -> Result<Vec<DownloadTaskSummary>, String> {
+    state.downloads.task_summaries().await
 }
 
 #[tauri::command]
@@ -314,6 +328,81 @@ pub async fn download_warnings(
     state.downloads.warnings().await
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeRequest {
+    drama_id: i64,
+    drama_title: String,
+    episode: u32,
+    episode_title: String,
+    source_url: String,
+    cover_url: Option<String>,
+}
+
+async fn prepare_tasks(
+    app: &AppHandle,
+    root_dir: Option<String>,
+    requests: Vec<EpisodeRequest>,
+) -> Result<Vec<DownloadTask>, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("本地下载目前仅支持 macOS 版".into());
+    }
+    if requests.is_empty() || requests.iter().any(|t| t.drama_id <= 0 || t.episode == 0) {
+        return Err("短剧或集数无效".into());
+    }
+    let root = match root_dir {
+        Some(path) => path,
+        None => load_settings(app).await?.root_dir,
+    };
+    let root = PathBuf::from(root);
+    if !root.is_absolute() {
+        return Err("下载目录必须是完整路径".into());
+    }
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(|e| format!("无法创建下载目录：{e}"))?;
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|e| e.to_string())?;
+    let root_dir = root.to_string_lossy().into_owned();
+    let hash = hls::hash(root_dir.as_bytes());
+    let stamp = storage::now();
+    Ok(requests
+        .into_iter()
+        .map(|r| DownloadTask {
+            schema_version: SCHEMA_VERSION,
+            id: format!("drama-{}-ep-{}-{}", r.drama_id, r.episode, &hash[..12]),
+            drama_id: r.drama_id,
+            drama_title: r.drama_title,
+            episode: r.episode,
+            episode_title: r.episode_title,
+            source_url: r.source_url,
+            root_dir: root_dir.clone(),
+            status: DownloadStatus::Queued,
+            progress: 0.0,
+            total_segments: 0,
+            completed_segments: Vec::new(),
+            error: None,
+            created_at: stamp.clone(),
+            updated_at: stamp.clone(),
+            init_segment: None,
+            cover_url: r.cover_url,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn download_enqueue_batch(
+    state: State<'_, crate::api::Api>,
+    app: AppHandle,
+    root_dir: Option<String>,
+    episodes: Vec<EpisodeRequest>,
+) -> Result<Vec<DownloadTaskSummary>, String> {
+    let incoming = prepare_tasks(&app, root_dir, episodes).await?;
+    let rows = state.downloads.enqueue_batch(incoming).await?;
+    Ok(rows.iter().map(DownloadTaskSummary::from).collect())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Tauri injects state/app alongside the episode fields.
 pub async fn download_enqueue(
@@ -327,49 +416,18 @@ pub async fn download_enqueue(
     root_dir: Option<String>,
     cover_url: Option<String>,
 ) -> Result<DownloadTask, String> {
-    if !cfg!(target_os = "macos") {
-        return Err("本地下载目前仅支持 macOS 版".into());
-    }
-    if drama_id <= 0 || episode == 0 {
-        return Err("短剧或集数无效".into());
-    }
-    let root = PathBuf::from(root_dir.unwrap_or(load_settings(&app).await?.root_dir));
-    if !root.is_absolute() {
-        return Err("下载目录必须是完整路径".into());
-    }
-    tokio::fs::create_dir_all(&root)
-        .await
-        .map_err(|e| format!("无法创建下载目录：{e}"))?;
-    let root = tokio::fs::canonicalize(root)
-        .await
-        .map_err(|e| e.to_string())?;
-    let root_dir = root.to_string_lossy().into_owned();
-    let id = format!(
-        "drama-{drama_id}-ep-{episode}-{}",
-        &hls::hash(root_dir.as_bytes())[..12]
-    );
-    let stamp = storage::now();
+    let item = EpisodeRequest {
+        drama_id,
+        drama_title,
+        episode,
+        episode_title,
+        source_url,
+        cover_url,
+    };
+    let mut incoming = prepare_tasks(&app, root_dir, vec![item]).await?;
     state
         .downloads
-        .enqueue(DownloadTask {
-            schema_version: SCHEMA_VERSION,
-            id,
-            drama_id,
-            drama_title,
-            episode,
-            episode_title,
-            source_url,
-            root_dir,
-            status: DownloadStatus::Queued,
-            progress: 0.0,
-            total_segments: 0,
-            completed_segments: Vec::new(),
-            error: None,
-            created_at: stamp.clone(),
-            updated_at: stamp,
-            init_segment: None,
-            cover_url,
-        })
+        .enqueue(incoming.pop().ok_or("未选择集数")?)
         .await
 }
 

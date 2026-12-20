@@ -166,22 +166,28 @@ export type NetworkTestResult = {
 export type DownloadStatus = "queued" | "downloading" | "paused" | "cancelled" | "failed" | "completed";
 
 export type DownloadTask = {
-  schema_version: number;
   id: string;
   drama_id: number;
   drama_title: string;
   episode: number;
   episode_title: string;
-  source_url: string;
-  root_dir: string;
   status: DownloadStatus;
   progress: number;
   total_segments: number;
-  completed_segments: unknown[];
+  completed_count: number;
   error?: string | null;
   cover_url?: string | null;
   created_at: string;
   updated_at: string;
+};
+
+export type LibraryRecord = {
+  drama_id: number;
+  title: string;
+  cover_path?: string | null;
+  cover_url?: string | null;
+  downloaded_episodes: number[];
+  last_downloaded_at?: string | null;
 };
 
 export type DownloadStatusSummary = {

@@ -43,3 +43,37 @@ test("failed filter groups failed and cancelled tasks together", () => {
   assert.equal(matchesDownloadFilter("queued", "queued"), true);
   assert.equal(matchesDownloadFilter("downloading", "queued"), false);
 });
+
+test("bursting queue events share a read and keep one trailing refresh", async () => {
+  const { coalesceRefresh } = await import("../../src/downloadsSummary.ts");
+  let active = 0;
+  let reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const refresh = coalesceRefresh(async () => {
+    assert.equal(++active, 1);
+    reads++;
+    await gate;
+    active--;
+  });
+  const events = Array.from({ length: 84 }, () => refresh());
+  assert.equal(reads, 1);
+  release();
+  await Promise.all(events);
+  assert.equal(reads, 2);
+  await refresh();
+  assert.equal(reads, 3);
+});
+
+test("a shared snapshot counts 84 outstanding episodes, with exact states", () => {
+  const rows = [
+    ...Array.from({length: 1208}, (_, i) => task(i % 120, "completed")),
+    ...Array.from({length: 84}, (_, i) => task(i % 30, i < 5 ? "downloading" : "queued")),
+  ];
+  const summary = summarizeDownloads(rows);
+  assert.equal(summary.unfinished_tasks, 84);
+  assert.equal(summary.unfinished_dramas, 30);
+  assert.equal(summary.downloading, 5);
+  assert.equal(summary.queued, 79);
+  assert.equal(unfinishedTaskCount(rows), summary.unfinished_tasks);
+});

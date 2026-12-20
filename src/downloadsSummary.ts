@@ -45,3 +45,27 @@ export function summarizeDownloads(tasks: DownloadSummaryTask[]): DownloadOvervi
     completed: tasks.filter((task) => task.status === "completed").length,
   };
 }
+
+// A completion during a read must trigger another read, but a burst only
+// needs one. Never discard a usable snapshot while waiting for the next one.
+export function coalesceRefresh(read: () => Promise<void>): () => Promise<void> {
+  let running: Promise<void> | undefined;
+  let again = false;
+  return () => {
+    if (running) {
+      again = true;
+      return running;
+    }
+    running = (async () => {
+      try {
+        do {
+          again = false;
+          await read();
+        } while (again);
+      } finally {
+        running = undefined;
+      }
+    })();
+    return running;
+  };
+}

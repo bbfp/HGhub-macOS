@@ -449,19 +449,16 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   };
 
   const enqueueEpisodes = async (selected: Episode[], rootDir?: string) => {
-    const results = await Promise.allSettled(selected.map((episode) => api.downloadEnqueue({
+    const results = await api.downloadEnqueueBatch(selected.map((episode) => ({
       dramaId: curId,
       dramaTitle: detail?.title || cards[curId]?.title || `短剧 ${curId}`,
       episode: episode.ep_num,
       episodeTitle: episode.title || `第 ${episode.ep_num} 集`,
       sourceUrl: playUrls[`${curId}:${episode.ep_num}`] || "",
-      rootDir,
       coverUrl: detail?.cover || cards[curId]?.cover,
-    })));
-    const failed = results.filter((result) => result.status === "rejected");
-    if (failed.length) throw new Error(`已加入 ${results.length - failed.length} 集，${failed.length} 集未加入，可重试：${String((failed[0] as PromiseRejectedResult).reason)}`);
+    })), rootDir);
     notifyDownloadsChanged();
-    toast(`已加入 ${selected.length} 集，可在“下载”查看任务`, "ok");
+    toast(`已加入 ${results.length} 集，可在“下载”查看任务`, "ok");
   };
 
   const pickEp = (ep: number) => {
